@@ -1931,9 +1931,18 @@ export class UnifiedStore {
             // #4313: one wall-clock sample per save batch — rows without a
             //  per-message first-sight stamp all carry the same second.
             const batchTs = Date.now();
+            // A full ingest offers every stored row again. put + release of such
+            // a row changes nothing but rewrites its content record twice, so
+            // look the row up first (same keys INSERT OR IGNORE conflicts on).
+            const storedRow = this.db.prepare(
+                "SELECT 1 FROM messages WHERE session_id = ? AND seq = ? " +
+                    "UNION ALL SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND content_hash = ? LIMIT 1",
+            );
+            const storedMedia = this.db.prepare("SELECT 1 FROM message_media WHERE session_id = ? AND seq = ? AND media_hash = ?");
             for (const m of messages) {
-                const hash = this.putContent(m.content, m.contentHash);
-                const res = this.db
+                const stored = m.contentHash !== undefined && !!storedRow.get(s.sessionId, m.seq, s.sessionId, m.msgId, m.contentHash);
+                const hash = stored ? m.contentHash! : this.putContent(m.content, m.contentHash);
+                const res = stored ? { changes: 0 } : this.db
                     .prepare(
                         "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
@@ -1941,7 +1950,7 @@ export class UnifiedStore {
                 if (res.changes === 0) {
                     // Idempotent re-receipt: the CAS row is still referenced
                     // by the existing message row — undo our refcount bump.
-                    this.releaseContent(hash);
+                    if (!stored) this.releaseContent(hash);
                     // #4506: an existing row may be a tombstone REACTIVATING
                     // (its message_media mappings were released at retire).
                     // The same idempotent upsert below restores mapping +
@@ -1949,6 +1958,7 @@ export class UnifiedStore {
                     // the release-on-no-change undoes the bump — net zero.
                     if (m.media && m.media.length > 0) {
                         for (const md of m.media) {
+                            if (storedMedia.get(s.sessionId, m.seq, md.hash)) continue;
                             this.putContent(md.bytes, md.hash);
                             const mmr = this.db
                                 .prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)")
@@ -1984,14 +1994,14 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
+                summary_bytes: number | null; start_msgid: string | null; end_msgid: string | null;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    "(CASE WHEN summary_bytes IS NULL THEN NULL ELSE 1 END) AS summary_bytes, start_msgid, end_msgid " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {

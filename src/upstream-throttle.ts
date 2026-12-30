@@ -93,6 +93,13 @@ function skipJsonString(body: string | Uint8Array, start: number): number | unde
     if (jsonCodeAt(body, start) !== 0x22) return undefined;
     let index = start + 1;
     while (index < body.length) {
+        // Plain characters are nearly all of a long body: skip them without a
+        // function call each.
+        if (typeof body !== "string") {
+            let byte = body[index]!;
+            while (byte >= 0x20 && byte !== 0x22 && byte !== 0x5c) byte = body[++index]!;
+            if (index >= body.length) return undefined;
+        }
         const code = jsonCodeAt(body, index);
         if (code === 0x22) return index + 1;
         if (code < 0x20) return undefined;

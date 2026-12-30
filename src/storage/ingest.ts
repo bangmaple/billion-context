@@ -465,6 +465,20 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
     return plan;
 }
 
+// Every save serializes and hashes each block's original messages (megabytes
+// per long session) although they never change after the compression. Keyed on
+// the view object, checked against its two fields.
+const storedViews = new WeakMap<BlockView, { text: string; count: number; json: string; hash: string }>();
+function storedView(view: BlockView): { json: string; hash: string } {
+    let hit = storedViews.get(view);
+    if (hit === undefined || hit.text !== view.text || hit.count !== view.count) {
+        const json = JSON.stringify(view);
+        hit = { text: view.text, count: view.count, json, hash: sha256Hex(json) };
+        storedViews.set(view, hit);
+    }
+    return hit;
+}
+
 /** Shared plan tail (everything except the messages log): given the same
  *  log + session, byte-identical output for both planners — the watermark
  *  fast path must not change what a full ingest would write. (#4182: the
@@ -514,8 +528,10 @@ function finishPlan(
         const views = completedViews.get(b.blockId);
         const full = views?.full ?? { text: b.summary, count: 0 };
         const one = views?.one ?? null;
-        const summaryJson = JSON.stringify(full);
-        const oneJson = one === null ? null : JSON.stringify(one);
+        const fullStored = storedView(full);
+        const oneStored = one === null ? null : storedView(one);
+        const summaryJson = fullStored.json;
+        const oneJson = oneStored?.json ?? null;
         const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
         let startSeq = -1;
         let endSeq = -1;
@@ -549,8 +565,8 @@ function finishPlan(
             // #5744: carry the digests so ingestSession can compare against the
             // stored row BEFORE any CAS op (putContent with a precomputed hash
             // recomputes nothing — same bytes, same utf8, same sha256).
-            summaryHash: sha256Hex(summaryJson),
-            oneHash: oneJson === null ? null : sha256Hex(oneJson),
+            summaryHash: fullStored.hash,
+            oneHash: oneStored?.hash ?? null,
             supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,

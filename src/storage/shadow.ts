@@ -2173,7 +2173,17 @@ function missingSlot(): DriftSlotFingerprint {
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const json = JSON.stringify(canonicalize(value)) ?? "null";
+    // thinkingTokens is a metering value the proxy re-projects from the latest
+    // usage report on every turn (projectThinkingMass). Rows below the ingest
+    // watermark keep the earlier value, so comparing it reports a permanent
+    // false drift that latches the session on full ingest.
+    let compared = value;
+    if (value !== null && typeof value === "object" && "thinkingTokens" in value) {
+        const copy = { ...(value as Record<string, unknown>) };
+        delete copy.thinkingTokens;
+        compared = copy;
+    }
+    const json = JSON.stringify(canonicalize(compared)) ?? "null";
     const normalized = splitMediaContent(json).content;
     const digest = sha256(normalized);
     const message = value as { id?: unknown; role?: unknown } | null;
